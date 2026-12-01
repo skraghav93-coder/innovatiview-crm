@@ -1,0 +1,5 @@
+After the call, return these three fields:
+call_outcome: exactly one of: Going, Not Going, Call Back, Wrong Number, Not Sure.
+  Going = Section 6 Branch A reached. Not Going = Branch B. Call Back = Branch C, or the call ended before any branch. Wrong Number = Branch D. Not Sure = Branch E.
+reason_not_going: the reason the operator gave for not going; empty otherwise.
+reporting_time_noted: Yes if the operator acknowledged the reporting time ({reporting_time}), otherwise No.

@@ -1,0 +1,306 @@
+// ExcellCore AI calling: the logic shared by the two server functions (ai-calling and ai-calling-webhook).
+// Kept free of Supabase and Deno so it can be tested on its own: the database and the network are passed in (ctx.db, ctx.fetch).
+//
+// Provider settings (call_providers.config), all set by a Super Admin in the portal:
+//   send:    { url, method, headers, mode: 'single' | 'batch', batch_size, body, item, call_id_path, ok_path }
+//            body / item / headers / url are templates: any "{{name}}" is filled per call (see VARIABLES).
+//            single: one request per number, body filled with that call's values.
+//            batch:  one request per batch_size numbers; body holds "{{calls}}", which becomes the list of filled "item" templates.
+//            call_id_path: where the provider's call id is in the reply ("data.call_id"; batch: "data.calls[].id", in the order sent).
+//   format:  { url, method, headers, body }   "Fetch format": what the provider says it needs (shown to the Super Admin).
+//   webhook: { items_path, ref_path, call_id_path, number_path, status_path, recording_path, answer_path, confirmation_path, status_map, done_statuses }
+//            where each result is in the provider's webhook message; status_map turns the provider's words into ours.
+
+export const VARIABLES = ['number', 'number_e164', 'name', 'center_code', 'center_name', 'city', 'state', 'project_id', 'project_name', 'exam',
+  'service', 'sheet', 'exam_date', 'shift', 'op_no', 'call_ref', 'callback_url', 'agent_number', 'agent_name', 'secret', 'calls'];
+
+// Where the results of a call are written, per sheet (the fixed AI columns)
+// calling: the sheet's own calling status column, also filled when the provider's webhook settings say so (copy_to_calling_status)
+// numberCol: the row's operator number; a result for a call to that number is only written while the row still has that number
+export const SHEETS: Record<string, { table: string; pk: string[]; status: string; recording: string; answer?: string | string[]; confirmation?: string; calling?: string; numberCol?: string }> = {
+  'Operator Calling': { table: 'operator_calling', pk: ['project_code', 'service', 'center_code', 'exam_date', 'op_no'], status: 'ai_calling_status', recording: 'recording_url', answer: 'ai_calling', calling: 'biometric_calling_status', numberCol: 'biometric_operator_number' },
+  'Exam day Calling': { table: 'exam_day_calling', pk: ['project_code', 'service', 'center_code', 'exam_date'], status: 'ai_eta_status', recording: 'ai_eta_url', answer: ['ai_eta_ae1', 'ai_eta_ae2'], confirmation: 'ai_principal_confirmation' },
+  'Mock Calling': { table: 'mock_calling', pk: ['project_code', 'service', 'center_code'], status: 'ai_calling_status', recording: 'recording_url' },
+  'TV Data Download Calling': { table: 'tv_data_download_calling', pk: ['project_code', 'service', 'center_code'], status: 'ai_calling_status', recording: 'recording_url' },
+};
+export const MAX_BULK = 2000;
+const BULK_ROLES = ['Super Admin', 'Admin', 'Project Manager', 'RM'];
+const SINGLE_ROLES = ['Super Admin', 'Admin', 'Project Manager', 'RM', 'AM'];
+
+// ---- small helpers ----
+export function normMobile(v: unknown): string {
+  let d = String(v ?? '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2); else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  return d;
+}
+export const mobileOk = (v: unknown) => /^[6-9]\d{9}$/.test(normMobile(v));
+
+// "a.b[0].c" -> one value; "a.b[].c" -> a list (one value per element)
+export function getPath(obj: any, path?: string): any {
+  if (!path) return undefined;
+  const parts = String(path).replace(/\[(\d*)\]/g, '.[$1]').split('.').filter(Boolean);
+  const walk = (o: any, i: number): any => {
+    if (i >= parts.length || o === undefined || o === null) return o;
+    const p = parts[i];
+    if (p === '[]') return Array.isArray(o) ? o.map((x) => walk(x, i + 1)) : undefined;
+    const m = /^\[(\d+)\]$/.exec(p);
+    return walk(m ? (Array.isArray(o) ? o[+m[1]] : undefined) : o[p], i + 1);
+  };
+  return walk(obj, 0);
+}
+
+// Fill "{{name}}" in a template (object, array or string). A string that is exactly "{{name}}" takes the value as it is
+// (so "{{calls}}" becomes a list); anywhere else the value is put in as text. Unknown names become ''.
+// "{{name|url}}" puts the value in URL-encoded, for providers that take form fields (From=...&StatusCallback=...)
+export function fill(tpl: any, vars: Record<string, any>): any {
+  if (typeof tpl === 'string') {
+    const whole = /^\{\{\s*([\w.]+)\s*\}\}$/.exec(tpl);
+    if (whole) { const v = vars[whole[1]]; return v === undefined || v === null ? '' : v; }
+    return tpl.replace(/\{\{\s*([\w.]+)\s*(\|\s*url\s*)?\}\}/g, (_, k, enc) => { const v = vars[k]; const t = v === undefined || v === null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)); return enc ? encodeURIComponent(t) : t; });
+  }
+  if (Array.isArray(tpl)) return tpl.map((x) => fill(x, vars));
+  if (tpl && typeof tpl === 'object') return Object.fromEntries(Object.entries(tpl).map(([k, v]) => [fill(k, vars), fill(v, vars)]));
+  return tpl;
+}
+const parseMaybe = (t: string) => { try { return JSON.parse(t); } catch { return t; } };
+const clip = (v: any, n = 4000) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return s && s.length > n ? s.slice(0, n) + '...' : v; };
+const truthy = (v: any) => v !== undefined && v !== null && v !== false && v !== '' && v !== 0 && String(v).toLowerCase() !== 'false';
+
+async function httpCall(fetchFn: typeof fetch, req: { url: string; method?: string; headers?: Record<string, string>; body?: any }) {
+  const method = (req.method || 'POST').toUpperCase();
+  const headers: Record<string, string> = { ...(req.headers || {}) };
+  let body: string | undefined;
+  if (method !== 'GET' && req.body !== undefined && req.body !== '') {
+    body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    if (!Object.keys(headers).some((h) => h.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json';
+  }
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const r = await fetchFn(req.url, { method, headers, body, signal: ctl.signal });
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, data: parseMaybe(text) };
+  } finally { clearTimeout(timer); }
+}
+const hideSecret = (x: any, secret?: string) => { if (!secret) return x; const s = JSON.stringify(x); return JSON.parse(s.split(secret).join('***')); };
+
+// ---- ai-calling: send calls ----
+export async function handleDispatch(body: any, ctx: any) {
+  const { user, db } = ctx;
+  if (!user || !user.role) return { status: 401, body: { error: 'Sign in first.' } };
+  const action = body?.action || 'call';
+
+  if (action === 'format' || action === 'test') {
+    if (user.role !== 'Super Admin') return { status: 403, body: { error: 'Only a Super Admin can do this.' } };
+    const prov = body.provider_id ? await db.getProvider(body.provider_id) : null;
+    const cfg = body.config || prov?.config || {};   // the form's unsaved settings can be tried before saving
+    const sec = (prov ? await db.getSecret(prov.id) : null) || {};
+    if (action === 'format') {
+      const f = cfg.format || {};
+      if (!f.url) return { status: 400, body: { error: 'Set the format address first.' } };
+      const vars = { secret: sec.secret || '' };
+      const r = await httpCall(ctx.fetch, { url: fill(f.url, vars), method: f.method || 'GET', headers: fill(f.headers || {}, vars), body: fill(f.body, vars) });
+      return { status: 200, body: { status: r.status, ok: r.ok, format: hideSecret(r.data, sec.secret) } };
+    }
+    // test: one call to a number typed by the Super Admin, not tied to any sheet row
+    if (!mobileOk(body.number)) return { status: 400, body: { error: 'Enter a valid 10 digit mobile number.' } };
+    body = { ...body, action: 'call', sheet: '', targets: [{ number: body.number, name: body.name || 'Test call', vars: body.vars || {} }], test: true, cfg,
+             prov: prov || { id: null, name: 'Unsaved provider', kind: body.kind || 'ai', active: true, sheets: [], config: cfg } };
+  } else if (action === 'poll') {
+    // providers without a webhook (config.poll, e.g. Vocalis): ask them about our unfinished calls of the last 24 hours
+    if (!SINGLE_ROLES.includes(user.role)) return { status: 403, body: { error: 'Not allowed.' } };
+    const open = (await db.openJobs()) || []; let checked = 0, finished = 0; const provs: Record<string, any> = {}, secs: Record<string, any> = {};
+    for (const job of open) {
+      if (!job.provider_id || !job.provider_call_id) continue;
+      const prov = provs[job.provider_id] ??= await db.getProvider(job.provider_id); const poll = prov?.config?.poll; if (!poll?.url) continue;
+      const sec = secs[job.provider_id] ??= ((await db.getSecret(job.provider_id)) || {});
+      const vars = { call_id: job.provider_call_id, call_ref: job.id, secret: sec.secret || '' };
+      const r = await httpCall(ctx.fetch, { url: fill(poll.url, vars), method: poll.method || 'GET', headers: fill(poll.headers || {}, vars) });
+      checked++; if (!r.ok || !r.data || typeof r.data !== 'object') continue;
+      await applyResult(db, prov.config.webhook || {}, r.data, job, job.provider_call_id);
+      const after = await db.getJob(job.id); if (after?.status === 'completed') finished++;
+    }
+    return { status: 200, body: { ok: true, open: open.length, checked, finished } };
+  } else if (action === 'recording') {
+    // a recording the provider only gives with its key (config.recording, e.g. Vocalis): fetched here and passed on as audio
+    const job = body.job_id ? await db.getJob(body.job_id) : null; if (!job) return { status: 404, body: { error: 'Call not found.' } };
+    if (!['Super Admin', 'Admin', 'Project Manager'].includes(user.role) && job.created_by_id !== user.id) return { status: 403, body: { error: 'Only your own calls.' } };
+    const prov = await db.getProvider(job.provider_id), rc = prov?.config?.recording, rid = job.result?.recording;
+    if (!rc?.url || !rid) return { status: 404, body: { error: 'No recording for this call.' } };
+    if (/^https?:\/\//.test(String(rid))) return { status: 200, body: { url: rid } };
+    const sec = (await db.getSecret(prov.id)) || {}, vars = { call_id: job.provider_call_id, recording_id: rid, secret: sec.secret || '' };
+    const res = await ctx.fetch(fill(rc.url, vars), { method: 'GET', headers: fill(rc.headers || {}, vars) });
+    if (!res.ok) return { status: 502, body: { error: 'The provider did not give the recording (HTTP ' + res.status + ').' } };
+    return { status: 200, raw: new Uint8Array(await res.arrayBuffer()), type: res.headers.get('content-type') || 'audio/mpeg' };
+  } else if (action !== 'call') return { status: 400, body: { error: 'Unknown action.' } };
+  const bulk = !!body.bulk;
+  if (!(bulk ? BULK_ROLES : SINGLE_ROLES).includes(user.role)) return { status: 403, body: { error: bulk ? 'Your role cannot send bulk calls.' : 'Your role cannot place calls.' } };
+  const prov = body.prov || await db.getProvider(body.provider_id);
+  if (!prov) return { status: 404, body: { error: 'Provider not found.' } };
+  if (!body.test && !prov.active) return { status: 400, body: { error: prov.name + ' is switched off.' } };
+  const sheetDef = SHEETS[body.sheet];
+  if (!body.test) {
+    if (!sheetDef) return { status: 400, body: { error: 'Calls can be placed from Operator Calling, Exam day, Mock and TV Data Download Calling.' } };
+    if (!(prov.sheets || []).includes(body.sheet)) return { status: 400, body: { error: prov.name + ' is not set up for ' + body.sheet + '.' } };
+  }
+  const cfg = body.cfg || prov.config || {}, send = cfg.send || {};
+  if (!send.url) return { status: 400, body: { error: prov.name + ' has no send address yet (Calling providers).' } };
+  const targets: any[] = Array.isArray(body.targets) ? body.targets : [];
+  if (!targets.length) return { status: 400, body: { error: 'No numbers to call.' } };
+  if (targets.length > (bulk ? MAX_BULK : 5)) return { status: 400, body: { error: bulk ? `At most ${MAX_BULK} calls at a time. Narrow the filter.` : 'Too many numbers for a single call.' } };
+  if (prov.kind === 'click' && !mobileOk(user.agent_number)) return { status: 400, body: { error: 'Click to call rings your mobile first, but no mobile number was found for your login. Add yourself in the PM / RM / AM DB with your login email and your mobile (Contact), then try again.' } };
+
+  // which rows may this person call? (the database decides, with the person's own login)
+  const skipped: any[] = [];
+  let allowed = new Set<string>();
+  if (!body.test) {
+    const pairs = [...new Map(targets.map((t) => [t.project_id + '|' + t.center_code, { p: t.project_id, c: t.center_code }])).values()];
+    allowed = new Set((await db.allowedPairs(pairs)).map((x: any) => x.p + '|' + x.c));
+  }
+  const sec = (prov.id ? await db.getSecret(prov.id) : null) || {};
+  const batchId = ctx.uuid(), seen = new Set<string>(), jobs: any[] = [];
+  for (const t of targets) {
+    const n = normMobile(t.number);
+    if (!mobileOk(n)) { skipped.push({ number: t.number, reason: 'not a valid mobile number' }); continue; }
+    if (!body.test) {
+      if (!allowed.has(t.project_id + '|' + t.center_code)) { skipped.push({ number: n, reason: 'not your center' }); continue; }
+      if (!t.pk || sheetDef.pk.some((k) => t.pk[k] === undefined || t.pk[k] === null || t.pk[k] === '')) { skipped.push({ number: n, reason: 'row not identified' }); continue; }
+    }
+    const dupKey = n + '|' + JSON.stringify(t.pk || {});
+    if (seen.has(dupKey)) { skipped.push({ number: n, reason: 'same number twice' }); continue; }
+    seen.add(dupKey);
+    const id = ctx.uuid(), shift = Math.min(2, Math.max(1, +t.shift || 1));
+    // click to call (Exotel, Servetel): nothing is written into the sheet. AI Calling Status and Recording URL are for the AI provider (Bolna) only,
+    // and after a click to call the caller sets Biometric Calling Status by hand. The call, its result and recording stay in the database (call_jobs, Latest calls).
+    const targetsCols = sheetDef && prov.kind === 'click' ? {} : sheetDef ? {
+      status: sheetDef.status, recording: sheetDef.recording, confirmation: sheetDef.confirmation || null,
+      answer: Array.isArray(sheetDef.answer) ? sheetDef.answer[shift - 1] : (sheetDef.answer || null), calling: sheetDef.calling || null,
+      guard: t.guard && sheetDef.numberCol ? sheetDef.numberCol : null,   // the call went to the row's own operator number
+    } : {};
+    const vars = {
+      ...(t.vars || {}), number: n, number_e164: '+91' + n, name: t.name || '', center_code: t.center_code || '', project_id: t.project_id || '',
+      service: t.pk?.service || t.vars?.service || '', sheet: body.sheet || '', exam_date: t.pk?.exam_date || t.vars?.exam_date || '', op_no: t.pk?.op_no ?? '',
+      shift, call_ref: id, callback_url: ctx.webhookBase(prov.id, sec.webhook_token) + '&ref=' + id,
+      agent_number: normMobile(user.agent_number), agent_name: user.name || '', secret: sec.secret || '',
+    };
+    jobs.push({
+      id, batch_id: batchId, provider_id: body.test ? (prov.id || null) : prov.id, provider_name: prov.name, kind: prov.kind,
+      created_by_id: user.id, created_by_email: user.email, created_by_name: user.name,
+      project_id: t.project_id || null, service: vars.service || null, sheet: body.sheet || (body.test ? 'Test call' : null), center_code: t.center_code || null,
+      table_name: sheetDef ? sheetDef.table : null, row_pk: t.pk || null, targets: targetsCols, number: n, name: t.name || null, status: 'queued', _vars: vars,
+    });
+  }
+  if (!jobs.length) return { status: 200, body: { batch_id: batchId, total: targets.length, sent: 0, failed: 0, skipped, errors: [] } };
+  await db.insertJobs(jobs.map(({ _vars, ...j }) => j));
+
+  let sent = 0, failed = 0; const errors: string[] = [];
+  const done = async (j: any, ok: boolean, request: any, response: any, callId: any, err?: string) => {
+    if (ok) sent++; else { failed++; if (err && errors.length < 5) errors.push(err); }
+    await db.updateJob(j.id, { status: ok ? 'sent' : 'failed', request: clip(hideSecret(request, sec.secret)), response: clip(response),
+      provider_call_id: callId === undefined || callId === null || callId === '' ? null : String(callId), error: ok ? null : (err || null), sent_at: new Date().toISOString() });
+  };
+  const okOf = (r: any) => r.ok && (!send.ok_path || truthy(getPath(r.data, send.ok_path)));
+  const errOf = (r: any) => `HTTP ${r.status}: ${String(typeof r.data === 'string' ? r.data : JSON.stringify(r.data)).slice(0, 200)}`;
+
+  if ((send.mode || 'single') === 'batch') {
+    const size = Math.max(1, Math.min(500, +send.batch_size || 50));
+    for (let i = 0; i < jobs.length; i += size) {
+      const part = jobs.slice(i, i + size), common = { ...part[0]._vars, calls: part.map((j) => fill(send.item ?? {}, j._vars)) };
+      const req = { url: fill(send.url, common), method: send.method || 'POST', headers: fill(send.headers || {}, common), body: fill(send.body ?? '{{calls}}', common) };
+      try {
+        const r = await httpCall(ctx.fetch, req), ok = okOf(r), ids = getPath(r.data, send.call_id_path);
+        for (let k = 0; k < part.length; k++) await done(part[k], ok, req, r.data, Array.isArray(ids) ? ids[k] : (part.length === 1 ? ids : undefined), ok ? '' : errOf(r));
+      } catch (e) { for (const j of part) await done(j, false, req, null, null, String((e as Error).message || e)); }
+    }
+  } else {
+    const queue = [...jobs];
+    await Promise.all(Array.from({ length: Math.min(5, queue.length) }, async () => {   // at most 5 requests at a time
+      while (queue.length) {
+        const j = queue.shift();
+        const req = { url: fill(send.url, j._vars), method: send.method || 'POST', headers: fill(send.headers || {}, j._vars), body: fill(send.body ?? {}, j._vars) };
+        try { const r = await httpCall(ctx.fetch, req), ok = okOf(r); await done(j, ok, req, r.data, getPath(r.data, send.call_id_path), ok ? '' : errOf(r)); }
+        catch (e) { await done(j, false, req, null, null, String((e as Error).message || e)); }
+      }
+    }));
+  }
+  return { status: 200, body: { batch_id: batchId, total: targets.length, sent, failed, skipped, errors } };
+}
+
+// ---- ai-calling-webhook: results from the provider ----
+export async function handleWebhook(params: { p?: string | null; t?: string | null; ref?: string | null }, payload: any, ctx: any) {
+  const { db } = ctx;
+  if (!params.p || !params.t) return { status: 401, body: { error: 'missing provider or token' } };
+  const prov = await db.getProvider(params.p);
+  const sec = prov ? await db.getSecret(prov.id) : null;
+  if (!prov || !sec || !sec.webhook_token || !safeEqual(String(params.t), String(sec.webhook_token))) return { status: 401, body: { error: 'not allowed' } };
+  const w = (prov.config || {}).webhook || {};
+  let items = w.items_path ? getPath(payload, w.items_path) : payload;
+  if (!Array.isArray(items)) items = [items];
+  const map = w.status_map || {}, doneSt: string[] = (w.done_statuses || []).map((x: string) => String(x).toLowerCase());
+  let matched = 0; const unmatched: any[] = [];
+  for (const it of items) {
+    const ref = (items.length === 1 && params.ref) || getPath(it, w.ref_path || 'call_ref') || getPath(it, 'metadata.call_ref');
+    const callId = getPath(it, w.call_id_path || 'call_id');
+    let job = await db.findJob(prov.id, ref ? String(ref) : null, callId !== undefined && callId !== null ? String(callId) : null);
+    // number_path: providers whose webhook carries no call id of ours (Servetel): the latest unfinished call to that number (last 3 hours)
+    if (!job && w.number_path && db.findJobByNumber) {
+      const nv = String(w.number_path).split('||').map((x: string) => getPath(it, x.trim())).find((v: any) => v !== undefined && v !== null && String(v).trim() !== '');
+      const n = normMobile(nv); if (mobileOk(n)) job = await db.findJobByNumber(prov.id, n);
+    }
+    if (!job) { unmatched.push(ref || callId || null); continue; }
+    matched++;
+    await applyResult(db, w, it, job, callId);
+  }
+  return { status: 200, body: { ok: true, matched, unmatched: unmatched.length } };
+}
+
+// One result (a webhook message, or the provider's answer when we ask about a call) written into call_jobs and, if the job says so, the sheet row
+async function applyResult(db: any, w: any, it: any, job: any, callId: any) {
+  const map = w.status_map || {}, doneSt: string[] = (w.done_statuses || []).map((x: string) => String(x).toLowerCase());
+    // status_path may list places to look, first one with a value wins: "extracted_data.call_outcome || status"
+  // "a.**.name": the first field called "name" anywhere under a (whatever category / nesting the provider uses)
+  const deep = (o: any, key: string, d = 0): any => { if (!o || typeof o !== 'object' || d > 6) return undefined;
+    for (const [k, v] of Object.entries(o)) { if (k.toLowerCase() === key.toLowerCase()) return v; }
+    for (const v of Object.values(o)) { const f = deep(v, key, d + 1); if (f !== undefined) return f; } return undefined; };
+  const pathVal = (p: string) => { const i = p.indexOf('.**.'); return i < 0 ? getPath(it, p) : deep(getPath(it, p.slice(0, i)), p.slice(i + 4)); };
+  const firstOf = (spec: string) => { for (const p of String(spec).split('||').map((x) => x.trim()).filter(Boolean)) { let v = pathVal(p); if (v && typeof v === 'object') v = v.objective ?? v.subjective ?? v.value ?? v.answer; if (v !== undefined && v !== null && String(v).trim() !== '') return v; } return undefined; };
+  let raw = firstOf(w.status_path || 'status'); if (raw && typeof raw === 'object') raw = raw.objective ?? raw.subjective;
+  const rawKey = String(raw ?? '').trim();
+  const status = raw === undefined || raw === null ? '' : String(map[rawKey] ?? map[rawKey.toLowerCase()] ?? rawKey);
+  const state = getPath(it, w.state_path || w.status_path?.split('||').pop()?.trim() || 'status');   // the call's own state (completed, no-answer ...) decides when it is finished
+  const res = { status, recording: str(getPath(it, w.recording_path)), answer: str(getPath(it, w.answer_path)), confirmation: str(getPath(it, w.confirmation_path)) };
+  const finished = !doneSt.length || doneSt.includes(String(raw ?? '').toLowerCase()) || doneSt.includes(String(state ?? '').toLowerCase());
+  await db.updateJob(job.id, { status: finished ? 'completed' : job.status === 'failed' ? 'failed' : 'sent', result: { ...res, raw: shrinkRaw(it) },
+    provider_call_id: job.provider_call_id || (callId !== undefined && callId !== null ? String(callId) : null), completed_at: finished ? new Date().toISOString() : null });
+  // write into the sheet row (created if it does not exist yet)
+  if (job.table_name && job.row_pk) {
+    const t = job.targets || {}, cols: Record<string, string> = {};
+    if (t.status && res.status) cols[t.status] = res.status;
+    if (t.recording && res.recording) cols[t.recording] = res.recording;
+    if (t.answer && res.answer) cols[t.answer] = res.answer;
+    if (t.confirmation && res.confirmation) cols[t.confirmation] = res.confirmation;
+    // the sheet's own calling status (Biometric Calling Status), only with a final result that is one of its choices
+    if (w.copy_to_calling_status && t.calling && finished && res.status && (!Array.isArray(w.calling_choices) || w.calling_choices.includes(res.status))) cols[t.calling] = res.status;
+    if (Object.keys(cols).length) {
+      const ok = await db.writeRow(job.table_name, job.row_pk, job.project_id, cols, t.guard ? { col: t.guard, value: job.number } : undefined);
+      if (ok === false) await db.updateJob(job.id, { error: 'Not written to the sheet: the operator number of the row was changed or removed after this call' });
+    }
+  }
+  }
+// an object (e.g. Bolna's extracted_data) becomes "key: value; key: value" so it reads well in the sheet
+// Bolna gives each answer as {objective | subjective, confidence}: only the answer itself is kept
+// The provider's message is kept with the result, without the bulky parts (transcript, timings, costs), so it always stays a readable
+// record. (Before, a long Bolna message was cut into plain text and the whole result became unreadable.)
+function shrinkRaw(it: any): any {
+  if (!it || typeof it !== 'object') return it;
+  const fits = (x: any) => JSON.stringify(x).length <= 8000;
+  if (fits(it)) return it;
+  const o: any = { ...it };
+  for (const k of ['transcript', 'latency_data', 'cost_breakdown', 'usage_breakdown', 'agent_extraction', 'context_details', 'batch_run_details']) delete o[k];
+  if (typeof it.transcript === 'string') o.transcript_start = it.transcript.slice(0, 1500);
+  if (fits(o)) return o;
+  return { id: it.id, status: it.status, extracted_data: it.extracted_data, telephony_data: it.telephony_data, summary: typeof it.summary === 'string' ? it.summary.slice(0, 1500) : undefined, note: 'message shortened' };
+}
+const str = (v: any): string => v === undefined || v === null ? '' : Array.isArray(v) ? v.map(str).filter(Boolean).join(', ')
+  : typeof v === 'object' ? (('objective' in v || 'subjective' in v) ? str(v.objective ?? v.subjective)
+    : Object.entries(v).filter(([k]) => k !== 'confidence').map(([k, x]) => { const t = str(x); return t ? `${k.replace(/_/g, ' ')}: ${t}` : ''; }).filter(Boolean).join('; ')) : String(v);
+function safeEqual(a: string, b: string) { if (a.length !== b.length) return false; let x = 0; for (let i = 0; i < a.length; i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i); return x === 0; }

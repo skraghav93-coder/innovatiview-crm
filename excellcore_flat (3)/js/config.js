@@ -12,4 +12,4 @@ const SB_KEY = 'sb_publishable_CBpxbmH9U-xq8Q2iKpAwfA_qsAeDgzw';
    "Web application" client is public (like the key above): add https://innovatiview-crm.vercel.app under its
    "Authorized JavaScript origins". The copy is made in the signed-in person's own Google Drive (scope drive.file:
    the portal can open only the files it made). Empty = the button explains what is missing. */
-const GOOGLE_CLIENT_ID = '';
+const GOOGLE_CLIENT_ID = '917691261444-bl2r4am9hlmenmm441j24rksaemu8qg7.apps.googleusercontent.com';
